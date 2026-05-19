@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     RATE_LIMIT_CALLS: int = 5
     RATE_LIMIT_PERIOD: int = 60
 
+    IA_API_KEY: str = ""
+    AI_MODEL: str = "llama-3.1-8b-instant"
+
     @property
     def database_url(self) -> str:
         if self.DATABASE_URL:
