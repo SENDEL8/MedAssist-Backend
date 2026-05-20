@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.v1.medical as medical_module
+from app.core import rate_limiter as rate_limiter_module
 from app.main import app
 from app.models.consultation import ConsultationResponse
 from app.services import ai_service as ai_service_module
@@ -17,13 +18,13 @@ def client_fixture(client):
     def _no_rate_limit():
         pass
 
-    app.dependency_overrides[medical_module.check_rate_limit] = _no_rate_limit
-    medical_module._rate_limit_store.clear()
+    app.dependency_overrides[medical_module.check_consultation_rate_limit] = _no_rate_limit
+    rate_limiter_module._in_memory_store.clear()
 
     yield client
 
-    app.dependency_overrides.pop(medical_module.check_rate_limit, None)
-    medical_module._rate_limit_store.clear()
+    app.dependency_overrides.pop(medical_module.check_consultation_rate_limit, None)
+    rate_limiter_module._in_memory_store.clear()
 
 
 def _register_and_login(client: TestClient) -> str:

@@ -1,5 +1,6 @@
 fastapi>=0.115.6
 uvicorn[standard]>=0.34.0
+gunicorn>=22.0.0
 sqlmodel>=0.0.22
 alembic>=1.14.1
 psycopg[binary]>=3.2.10
@@ -16,3 +17,4 @@ groq>=0.13.0
 google-genai>=1.0.0
 python-multipart>=0.0.18
 tenacity>=8.2.3
+redis>=5.0.0

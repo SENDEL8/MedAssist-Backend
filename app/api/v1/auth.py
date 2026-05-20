@@ -1,10 +1,12 @@
 import logging
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_session
+from app.core.config import get_settings
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -12,9 +14,12 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
+from app.models.login_attempt import LoginAttempt
 from app.models.user import TokenResponse, User, UserCreate, UserLogin, UserResponse
 
 logger = logging.getLogger("medassist.auth")
+
+settings = get_settings()
 
 router = APIRouter()
 
@@ -26,6 +31,58 @@ class RefreshRequest(BaseModel):
 class RefreshResponse(BaseModel):
     access_token: str
     refresh_token: str
+
+
+def _get_today_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _check_account_locked(session: Session, email: str) -> bool:
+    today = _get_today_str()
+    attempt = session.exec(
+        select(LoginAttempt).where(
+            LoginAttempt.email == email.lower(),
+            LoginAttempt.attempt_date == today,
+        )
+    ).first()
+    if attempt is None:
+        return False
+    return attempt.failed_count >= settings.MAX_LOGIN_ATTEMPTS_PER_DAY
+
+
+def _record_failed_login(session: Session, email: str):
+    today = _get_today_str()
+    attempt = session.exec(
+        select(LoginAttempt).where(
+            LoginAttempt.email == email.lower(),
+            LoginAttempt.attempt_date == today,
+        )
+    ).first()
+    if attempt is None:
+        attempt = LoginAttempt(email=email.lower(), failed_count=1, attempt_date=today)
+        session.add(attempt)
+    else:
+        attempt.failed_count += 1
+    session.commit()
+    logger.warning(
+        "Failed login attempt for %s: count=%d/%d",
+        email.lower(),
+        attempt.failed_count,
+        settings.MAX_LOGIN_ATTEMPTS_PER_DAY,
+    )
+
+
+def _reset_failed_logins(session: Session, email: str):
+    today = _get_today_str()
+    attempt = session.exec(
+        select(LoginAttempt).where(
+            LoginAttempt.email == email.lower(),
+            LoginAttempt.attempt_date == today,
+        )
+    ).first()
+    if attempt is not None:
+        session.delete(attempt)
+        session.commit()
 
 
 @router.post(
@@ -79,13 +136,23 @@ async def login(
     data: UserLogin,
     session: Session = Depends(get_session),
 ):
-    user = session.exec(select(User).where(User.email == data.email.lower())).first()
+    email = data.email.lower()
+
+    if _check_account_locked(session, email):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos fallidos. Intente nuevamente manana o resetee su contrasena.",
+        )
+
+    user = session.exec(select(User).where(User.email == email)).first()
     if not user or not verify_password(data.password, user.hashed_password):
+        _record_failed_login(session, email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Correo o contrasena incorrectos",
         )
 
+    _reset_failed_logins(session, email)
     logger.info("Usuario inicio sesion: id=%s", user.id)
 
     access_token = create_access_token(user.id)

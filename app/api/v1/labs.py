@@ -1,9 +1,5 @@
 import json
 import logging
-import os
-import time
-import uuid
-from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from sqlmodel import Session, select
@@ -11,6 +7,7 @@ from sqlmodel import Session, select
 from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.database import get_session
+from app.core.rate_limiter import check_rate_limit
 from app.models.lab_exam import LabExam, LabExamHistoryItem, LabExamResponse
 from app.models.user import User
 from app.services.vision_service import VisionError, analyze_image
@@ -24,34 +21,19 @@ router = APIRouter()
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
 
-# Simple in-memory rate limiter for vision endpoint keyed by user_id
-_vision_rate_limit_store: dict[int, list[float]] = defaultdict(list)
-
 
 def check_vision_rate_limit(
     current_user: User = Depends(get_current_user),
 ):
-    """Rate limit: N requests per period seconds for vision endpoint, keyed by authenticated user_id."""
-    user_id = current_user.id
-    now = time.time()
-    period = settings.VISION_RATE_LIMIT_PERIOD
-    max_calls = settings.VISION_RATE_LIMIT_CALLS
-
-    _vision_rate_limit_store[user_id] = [
-        t for t in _vision_rate_limit_store[user_id] if now - t < period
-    ]
-
-    if len(_vision_rate_limit_store[user_id]) >= max_calls:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Demasiadas solicitudes. Espere un momento. Limite: {max_calls} cada {period} segundos.",
-        )
-
-    _vision_rate_limit_store[user_id].append(now)
+    check_rate_limit(
+        key="vision",
+        max_calls=settings.VISION_RATE_LIMIT_CALLS,
+        period=settings.VISION_RATE_LIMIT_PERIOD,
+        user_id=current_user.id,
+    )
 
 
 def _detect_mime_type(content: bytes) -> str | None:
-    """Detect MIME type from image magic bytes."""
     if content[:3] == b"\xff\xd8\xff":
         return "image/jpeg"
     if content[:8] == b"\x89PNG\r\n\x1a\n":
@@ -59,8 +41,7 @@ def _detect_mime_type(content: bytes) -> str | None:
     return None
 
 
-def _validate_image_file(file: UploadFile) -> str:
-    """Validate uploaded image file. Returns detected MIME type if valid."""
+def _validate_image_file(file: UploadFile) -> tuple[str, bytes]:
     content = file.file.read()
 
     if len(content) > MAX_FILE_SIZE:
@@ -70,15 +51,13 @@ def _validate_image_file(file: UploadFile) -> str:
             detail="La imagen es demasiado grande. Maximo 10MB.",
         )
 
-    # Detect MIME type from magic bytes (more reliable than client-provided content_type)
     detected_mime = _detect_mime_type(content)
 
     if detected_mime is None:
-        # Fallback: check file extension from filename
         filename = file.filename or ""
-        ext = os.path.splitext(filename)[1].lower()
-        if ext in ALLOWED_EXTENSIONS:
-            detected_mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext in ("jpg", "jpeg", "png"):
+            detected_mime = "image/jpeg" if ext in ("jpg", "jpeg") else "image/png"
         else:
             file.file.seek(0)
             logger.warning(
@@ -100,22 +79,7 @@ def _validate_image_file(file: UploadFile) -> str:
 
     file.file.seek(0)
     logger.info("Image validated: mime_type=%s, size=%d bytes", detected_mime, len(content))
-    return detected_mime
-
-
-def _save_image(image_bytes: bytes, mime_type: str) -> str:
-    """Save image to uploads directory. Returns relative file path."""
-    upload_dir = settings.upload_dir
-    os.makedirs(upload_dir, exist_ok=True)
-
-    ext = "jpg" if mime_type == "image/jpeg" else "png"
-    filename = f"{uuid.uuid4()}.{ext}"
-    file_path = os.path.join(upload_dir, filename)
-
-    with open(file_path, "wb") as f:
-        f.write(image_bytes)
-
-    return f"uploads/lab_exams/{filename}"
+    return detected_mime, content
 
 
 @router.post(
@@ -130,11 +94,9 @@ async def analyze_lab_exam(
     _rate_limited: None = Depends(check_vision_rate_limit),
 ):
     try:
-        mime_type = _validate_image_file(file)
+        mime_type, image_bytes = _validate_image_file(file)
     except HTTPException:
         raise
-
-    image_bytes = file.file.read()
 
     try:
         result = analyze_image(image_bytes, mime_type)
@@ -162,11 +124,8 @@ async def analyze_lab_exam(
             detail="Error al procesar la imagen con IA. Intente nuevamente.",
         ) from exc
 
-    image_path = _save_image(image_bytes, mime_type)
-
     lab_exam = LabExam(
         user_id=current_user.id,
-        image_path=image_path,
         extracted_values=json.dumps([v.model_dump() for v in result.extracted_values]),
         ai_summary=result.plain_language_summary,
         ai_warning=result.medical_warning,
@@ -191,7 +150,7 @@ async def get_user_lab_exams(
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    limit = min(limit, 100)  # Cap at 100
+    limit = min(limit, 100)
 
     lab_exams = session.exec(
         select(LabExam)
@@ -204,7 +163,6 @@ async def get_user_lab_exams(
     return [
         LabExamHistoryItem(
             id=exam.id,
-            image_path=exam.image_path,
             extracted_values=json.loads(exam.extracted_values) if exam.extracted_values else [],
             plain_language_summary=exam.ai_summary,
             medical_warning=exam.ai_warning,

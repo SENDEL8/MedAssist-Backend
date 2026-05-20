@@ -1,7 +1,6 @@
 from pydantic_settings import BaseSettings
 from pydantic import field_validator
 from functools import lru_cache
-import os
 
 
 class Settings(BaseSettings):
@@ -30,7 +29,9 @@ class Settings(BaseSettings):
     VISION_RATE_LIMIT_CALLS: int = 3
     VISION_RATE_LIMIT_PERIOD: int = 60
 
-    UPLOAD_DIR: str = ""
+    MAX_LOGIN_ATTEMPTS_PER_DAY: int = 5
+
+    REDIS_URL: str = ""
 
     @property
     def database_url(self) -> str:
@@ -49,21 +50,6 @@ class Settings(BaseSettings):
     @property
     def allowed_origins_list(self) -> list[str]:
         return [o.strip() for o in self.ALLOWED_ORIGINS.split(",") if o.strip()]
-
-    @property
-    def upload_dir(self) -> str:
-        if self.UPLOAD_DIR:
-            resolved = os.path.realpath(self.UPLOAD_DIR)
-        else:
-            base = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-            resolved = os.path.realpath(os.path.join(base, "uploads", "lab_exams"))
-
-        if not resolved.startswith(os.path.realpath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))):
-            raise ValueError(
-                f"UPLOAD_DIR debe estar dentro del directorio del proyecto. Recibido: {resolved}"
-            )
-
-        return resolved
 
     @field_validator("SECRET_KEY")
     @classmethod

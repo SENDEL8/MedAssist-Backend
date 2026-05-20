@@ -31,12 +31,22 @@ class RequestIdFilter(logging.Filter):
         return True
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | [%(request_id)s] | %(message)s",
+_request_id_filter = RequestIdFilter()
+
+_fmt = logging.Formatter(
+    "%(asctime)s | %(levelname)s | %(name)s | [%(request_id)s] | %(message)s",
 )
+
+_handler = logging.StreamHandler()
+_handler.setFormatter(_fmt)
+_handler.addFilter(_request_id_filter)
+
+_root = logging.getLogger()
+_root.handlers.clear()
+_root.addHandler(_handler)
+_root.setLevel(logging.INFO)
+
 logger = logging.getLogger("medassist")
-logger.addFilter(RequestIdFilter())
 
 if settings.SENTRY_DSN:
     sentry_sdk.init(dsn=settings.SENTRY_DSN, traces_sample_rate=0.1)

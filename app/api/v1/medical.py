@@ -1,6 +1,4 @@
 import logging
-import time
-from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlmodel import Session, select
@@ -8,6 +6,7 @@ from sqlmodel import Session, select
 from app.api.deps import get_current_user
 from app.core.database import get_session
 from app.core.config import get_settings
+from app.core.rate_limiter import check_rate_limit
 from app.models.consultation import Consultation, ConsultationHistoryItem, ConsultationRequest, ConsultationResponse
 from app.models.user import User
 from app.services.ai_service import consult_ai
@@ -18,32 +17,16 @@ settings = get_settings()
 
 router = APIRouter()
 
-# Simple in-memory rate limiter keyed by user_id
-_rate_limit_store: dict[int, list[float]] = defaultdict(list)
 
-
-def check_rate_limit(
+def check_consultation_rate_limit(
     current_user: User = Depends(get_current_user),
-    request: Request = Request,
 ):
-    """Rate limit: N requests per period seconds, keyed by authenticated user_id."""
-    user_id = current_user.id
-    now = time.time()
-    period = settings.RATE_LIMIT_PERIOD
-    max_calls = settings.RATE_LIMIT_CALLS
-
-    # Clean old entries
-    _rate_limit_store[user_id] = [
-        t for t in _rate_limit_store[user_id] if now - t < period
-    ]
-
-    if len(_rate_limit_store[user_id]) >= max_calls:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Demasiadas consultas. Limite: {max_calls} cada {period} segundos.",
-        )
-
-    _rate_limit_store[user_id].append(now)
+    check_rate_limit(
+        key="consultation",
+        max_calls=settings.RATE_LIMIT_CALLS,
+        period=settings.RATE_LIMIT_PERIOD,
+        user_id=current_user.id,
+    )
 
 
 @router.post(
@@ -55,7 +38,7 @@ async def create_consultation(
     data: ConsultationRequest,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
-    _rate_limited: None = Depends(check_rate_limit),
+    _rate_limited: None = Depends(check_consultation_rate_limit),
 ):
     if not data.temperature and not data.heart_rate and not data.symptoms.strip():
         raise HTTPException(
@@ -119,7 +102,7 @@ async def get_user_consultations(
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    limit = min(limit, 100)  # Cap at 100
+    limit = min(limit, 100)
 
     consultations = session.exec(
         select(Consultation)

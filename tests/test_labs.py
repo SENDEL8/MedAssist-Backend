@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.v1.labs as labs_module
+from app.core import rate_limiter as rate_limiter_module
 from app.main import app
 from app.models.lab_exam import LabExamResponse
 from app.services.vision_service import MEDICAL_WARNING, _parse_response, VisionError
@@ -17,12 +18,12 @@ def client_fixture(client):
         pass
 
     app.dependency_overrides[labs_module.check_vision_rate_limit] = _no_rate_limit
-    labs_module._vision_rate_limit_store.clear()
+    rate_limiter_module._in_memory_store.clear()
 
     yield client
 
     app.dependency_overrides.pop(labs_module.check_vision_rate_limit, None)
-    labs_module._vision_rate_limit_store.clear()
+    rate_limiter_module._in_memory_store.clear()
 
 
 def _register_and_login(client: TestClient, email: str = "test@med.com") -> str:
@@ -357,11 +358,9 @@ class TestRateLimiting:
 
             token = _register_and_login(client)
 
-            # Remove rate limit override for this test
             app.dependency_overrides.pop(labs_module.check_vision_rate_limit, None)
-            labs_module._vision_rate_limit_store.clear()
+            rate_limiter_module._in_memory_store.clear()
 
-            # First 3 requests should succeed
             for i in range(3):
                 response = client.post(
                     "/api/v1/labs/analyze",
@@ -370,7 +369,6 @@ class TestRateLimiting:
                 )
                 assert response.status_code == 200, f"Request {i+1} should succeed"
 
-            # 4th request should be rate limited
             response = client.post(
                 "/api/v1/labs/analyze",
                 files={"file": ("test4.jpg", JPEG_HEADER + b"fake-image-data", "image/jpeg")},
@@ -379,7 +377,6 @@ class TestRateLimiting:
             assert response.status_code == 429
             assert "Demasiadas solicitudes" in response.json()["detail"]
 
-            # Restore rate limit override for other tests
             def _no_rate_limit():
                 pass
             app.dependency_overrides[labs_module.check_vision_rate_limit] = _no_rate_limit

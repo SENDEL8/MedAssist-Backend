@@ -1,43 +1,34 @@
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import StaticPool
-from sqlmodel import SQLModel, Session, create_engine
+from sqlmodel import SQLModel
 
-from app.api import deps
-from app.core import database as db_module
-from app.core.config import get_settings
+import app.api.v1.labs as labs_module
+import app.api.v1.medical as medical_module
+from app.core import rate_limiter as rate_limiter_module
+from app.core.database import engine
 from app.main import app
 
 
-@pytest.fixture(autouse=True)
-def clear_settings_cache():
-    """Clear cached settings between tests to ensure isolation."""
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
+@pytest.fixture(name="base_client")
+def base_client_fixture():
+    SQLModel.metadata.create_all(engine)
+    try:
+        yield TestClient(app)
+    finally:
+        SQLModel.metadata.drop_all(engine)
 
 
 @pytest.fixture(name="client")
-def client_fixture():
-    """Create a test client with an in-memory SQLite database."""
-    test_engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(test_engine)
+def client_fixture(base_client: TestClient):
+    def _no_rate_limit():
+        pass
 
-    original_engine = db_module.engine
+    app.dependency_overrides[labs_module.check_vision_rate_limit] = _no_rate_limit
+    app.dependency_overrides[medical_module.check_consultation_rate_limit] = _no_rate_limit
+    rate_limiter_module._in_memory_store.clear()
 
-    def get_test_session():
-        with Session(test_engine) as session:
-            yield session
+    yield base_client
 
-    db_module.engine = test_engine
-    app.dependency_overrides[db_module.get_session] = get_test_session
-
-    with TestClient(app) as client:
-        yield client
-
-    app.dependency_overrides.clear()
-    db_module.engine = original_engine
+    app.dependency_overrides.pop(labs_module.check_vision_rate_limit, None)
+    app.dependency_overrides.pop(medical_module.check_consultation_rate_limit, None)
+    rate_limiter_module._in_memory_store.clear()
