@@ -5,7 +5,7 @@ import time
 import uuid
 from collections import defaultdict
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user
@@ -23,30 +23,31 @@ router = APIRouter()
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "uploads", "lab_exams")
 
-# Simple in-memory rate limiter for vision endpoint
-_vision_rate_limit_store: dict[str, list[float]] = defaultdict(list)
+# Simple in-memory rate limiter for vision endpoint keyed by user_id
+_vision_rate_limit_store: dict[int, list[float]] = defaultdict(list)
 
 
-def check_vision_rate_limit(request: Request):
-    """Rate limit: N requests per period seconds for vision endpoint, keyed by client IP."""
-    client_ip = request.client.host if request.client else "unknown"
+def check_vision_rate_limit(
+    current_user: User = Depends(get_current_user),
+):
+    """Rate limit: N requests per period seconds for vision endpoint, keyed by authenticated user_id."""
+    user_id = current_user.id
     now = time.time()
     period = settings.VISION_RATE_LIMIT_PERIOD
     max_calls = settings.VISION_RATE_LIMIT_CALLS
 
-    _vision_rate_limit_store[client_ip] = [
-        t for t in _vision_rate_limit_store[client_ip] if now - t < period
+    _vision_rate_limit_store[user_id] = [
+        t for t in _vision_rate_limit_store[user_id] if now - t < period
     ]
 
-    if len(_vision_rate_limit_store[client_ip]) >= max_calls:
+    if len(_vision_rate_limit_store[user_id]) >= max_calls:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Demasiadas solicitudes. Espere un momento. Limite: {max_calls} cada {period} segundos.",
         )
 
-    _vision_rate_limit_store[client_ip].append(now)
+    _vision_rate_limit_store[user_id].append(now)
 
 
 def _detect_mime_type(content: bytes) -> str | None:
@@ -104,11 +105,12 @@ def _validate_image_file(file: UploadFile) -> str:
 
 def _save_image(image_bytes: bytes, mime_type: str) -> str:
     """Save image to uploads directory. Returns relative file path."""
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    upload_dir = settings.upload_dir
+    os.makedirs(upload_dir, exist_ok=True)
 
     ext = "jpg" if mime_type == "image/jpeg" else "png"
     filename = f"{uuid.uuid4()}.{ext}"
-    file_path = os.path.join(UPLOAD_DIR, filename)
+    file_path = os.path.join(upload_dir, filename)
 
     with open(file_path, "wb") as f:
         f.write(image_bytes)
@@ -120,12 +122,12 @@ def _save_image(image_bytes: bytes, mime_type: str) -> str:
     "/analyze",
     response_model=LabExamResponse,
     summary="Analizar examen de laboratorio con IA",
-    dependencies=[Depends(check_vision_rate_limit)],
 )
 async def analyze_lab_exam(
     file: UploadFile,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
+    _rate_limited: None = Depends(check_vision_rate_limit),
 ):
     try:
         mime_type = _validate_image_file(file)
@@ -184,12 +186,18 @@ async def analyze_lab_exam(
     summary="Historial de examenes de laboratorio del usuario",
 )
 async def get_user_lab_exams(
+    skip: int = 0,
+    limit: int = 50,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
+    limit = min(limit, 100)  # Cap at 100
+
     lab_exams = session.exec(
         select(LabExam)
         .where(LabExam.user_id == current_user.id)
+        .offset(skip)
+        .limit(limit)
         .order_by(LabExam.created_at.desc())
     ).all()
 

@@ -1,11 +1,18 @@
 import os
+import sys
 from logging.config import fileConfig
+
+# Add the backend directory to the Python path
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 from sqlmodel import SQLModel
 
 from app.core.config import get_settings
+from app.models.user import User  # noqa: F401
+from app.models.consultation import Consultation  # noqa: F401
+from app.models.lab_exam import LabExam  # noqa: F401
 
 settings = get_settings()
 

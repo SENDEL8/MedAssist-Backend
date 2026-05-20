@@ -47,10 +47,21 @@ class ConsultationRequest(BaseModel):
     @field_validator("gender")
     @classmethod
     def validate_gender(cls, v: str) -> str:
-        allowed = {"Masculino", "Femenino", "masculino", "femenino", "M", "F"}
-        if v not in allowed:
+        mapping = {
+            "masculino": "Masculino",
+            "m": "Masculino",
+            "male": "Masculino",
+            "hombre": "Masculino",
+            "varon": "Masculino",
+            "femenino": "Femenino",
+            "f": "Femenino",
+            "female": "Femenino",
+            "mujer": "Femenino",
+        }
+        normalized = mapping.get(v.lower().strip(), v)
+        if normalized not in ("Masculino", "Femenino"):
             raise ValueError("Genero debe ser Masculino o Femenino")
-        return v
+        return normalized
 
     @field_validator("temperature")
     @classmethod

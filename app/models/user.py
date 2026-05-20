@@ -1,7 +1,15 @@
 from datetime import datetime, timezone
+import re
 
 from pydantic import BaseModel, EmailStr, field_validator
 from sqlmodel import Field, SQLModel
+from sqlalchemy import event
+
+
+def _sanitize_name(v: str) -> str:
+    """Strip HTML tags and trim whitespace from name fields."""
+    cleaned = re.sub(r"<[^>]+>", "", v)
+    return cleaned.strip()
 
 
 class User(SQLModel, table=True):
@@ -21,10 +29,20 @@ class User(SQLModel, table=True):
     )
 
 
+@event.listens_for(User, "before_update")
+def receive_before_update(mapper, connection, target):
+    target.updated_at = datetime.now(timezone.utc)
+
+
 class UserCreate(SQLModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=2, max_length=200)
+
+    @field_validator("full_name")
+    @classmethod
+    def sanitize_full_name(cls, v: str) -> str:
+        return _sanitize_name(v)
 
     @field_validator("password")
     @classmethod
@@ -35,6 +53,8 @@ class UserCreate(SQLModel):
             raise ValueError("La contrasena debe contener al menos una letra minuscula")
         if not any(c.isdigit() for c in v):
             raise ValueError("La contrasena debe contener al menos un numero")
+        if not any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in v):
+            raise ValueError("La contrasena debe contener al menos un caracter especial (!@#$%^&*...)")
         return v
 
 
@@ -52,5 +72,6 @@ class UserResponse(BaseModel):
 
 class TokenResponse(BaseModel):
     access_token: str
+    refresh_token: str = ""
     token_type: str = "bearer"
     user: UserResponse

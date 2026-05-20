@@ -1,6 +1,6 @@
 # MedAssist API — Backend
 
-Backend de la app MedAssist, un asistente medico personal con autenticacion segura, consultas medicas con IA y recordatorios de medicamentos.
+Backend de la app MedAssist, un asistente medico personal con autenticacion segura, consultas medicas con IA, analisis de examenes de laboratorio y recordatorios de medicamentos.
 
 ## Stack
 
@@ -8,12 +8,14 @@ Backend de la app MedAssist, un asistente medico personal con autenticacion segu
 |---|---|
 | Framework | FastAPI (Python 3.11+) |
 | Base de datos | PostgreSQL 16 |
-| ORM | SQLModel |
-| Auth | JWT (PyJWT) + Bcrypt |
+| ORM | SQLModel + Alembic |
+| Auth | JWT (PyJWT) + Bcrypt + Refresh tokens |
 | Validacion | Pydantic v2 |
-| IA | Groq (Structured Outputs / JSON Mode) |
-| Tests | Pytest + httpx |
-| Observabilidad | Sentry + Python Logging |
+| IA Texto | Groq (Structured Outputs / JSON Mode) |
+| IA Vision | Gemini 2.0 Flash (OCR + analisis) |
+| Tests | Pytest + TestClient |
+| Observabilidad | Sentry + Python Logging + Request ID |
+| Resiliencia | Tenacity (retry con backoff exponencial) |
 
 ## Requisitos
 
@@ -54,9 +56,13 @@ SECRET_KEY=tu_clave_secreta_de_al_menos_32_caracteres
 
 ALLOWED_ORIGINS=http://localhost:8081,http://localhost:3000
 
-# API de IA (Groq)
-GROQ_API_KEY=tu_api_key
-GROQ_MODEL=llama-3.1-70b-versatile
+# API de IA (Groq) - Consultas de texto
+IA_API_KEY=tu_groq_api_key
+AI_MODEL=llama-3.1-8b-instant
+
+# API de Vision (Gemini) - Analisis de examenes
+GEMINI_API_KEY=tu_gemini_api_key
+VISION_MODEL=gemini-2.0-flash
 
 # Sentry (opcional)
 SENTRY_DSN=
@@ -67,14 +73,31 @@ SENTRY_DSN=
 ### Opcion 1: Docker (recomendado)
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 
 ### Opcion 2: PostgreSQL local
 
 ```bash
-# Crear la base de datos
 psql -U postgres -c "CREATE DATABASE medassist;"
+```
+
+## Migraciones (Alembic)
+
+**Obligatorio antes de usar la API en produccion:**
+
+```bash
+# Generar migracion inicial (primera vez)
+alembic revision --autogenerate -m "initial schema"
+
+# Aplicar migraciones
+alembic upgrade head
+
+# Ver estado actual
+alembic current
+
+# Crear nueva migracion tras cambiar modelos
+alembic revision --autogenerate -m "descripcion del cambio"
 ```
 
 ## Ejecucion
@@ -91,6 +114,7 @@ La API estara en `http://localhost:8000`.
 
 - **Documentacion Swagger:** `http://localhost:8000/docs`
 - **Health check:** `http://localhost:8000/health`
+- **Readiness probe:** `http://localhost:8000/health/ready`
 
 ## Estructura
 
@@ -100,21 +124,28 @@ backend/
 │   ├── api/
 │   │   ├── v1/
 │   │   │   ├── auth.py       # Endpoints de autenticacion
-│   │   │   └── medical.py    # Endpoints de consulta medica
-│   │   └── deps.py           # Dependencias (auth, db)
+│   │   │   ├── medical.py    # Endpoints de consulta medica
+│   │   │   └── labs.py       # Endpoints de analisis de examenes
+│   │   └── deps.py           # Dependencias (auth, db, rate limit)
 │   ├── core/
 │   │   ├── config.py         # Variables de entorno
 │   │   ├── database.py       # Conexion a PostgreSQL
-│   │   └── security.py       # JWT + Bcrypt
+│   │   └── security.py       # JWT + Bcrypt + Refresh tokens
 │   ├── models/
-│   │   ├── user.py           # Modelo de usuario
-│   │   └── consultation.py   # Modelos de consulta
+│   │   ├── user.py           # Modelo de usuario + validaciones
+│   │   ├── consultation.py   # Modelos de consulta medica
+│   │   └── lab_exam.py       # Modelos de examenes de laboratorio
 │   ├── services/
-│   │   └── ai_service.py     # Servicio de IA (prompts, validacion)
-│   └── main.py               # Punto de entrada
+│   │   ├── ai_service.py     # Servicio de IA (consultas texto - Groq)
+│   │   └── vision_service.py # Servicio de vision (examenes - Gemini)
+│   └── main.py               # Punto de entrada + middleware + excepciones
 ├── alembic/                  # Migraciones de base de datos
+├── uploads/                  # Imagenes de examenes subidos
 ├── tests/
-│   └── test_auth.py          # Tests de autenticacion
+│   ├── conftest.py           # Fixtures compartidas
+│   ├── test_auth.py          # Tests de autenticacion
+│   ├── test_medical.py       # Tests de consultas medicas
+│   └── test_labs.py          # Tests de examenes de laboratorio
 ├── docker-compose.yml        # PostgreSQL container
 └── requirements.txt
 ```
@@ -127,6 +158,7 @@ backend/
 |---|---|---|---|
 | `POST` | `/api/v1/auth/register` | Registrar nuevo usuario | No |
 | `POST` | `/api/v1/auth/login` | Inicio de sesion | No |
+| `POST` | `/api/v1/auth/refresh` | Renovar token de acceso | No (refresh token) |
 | `GET` | `/api/v1/auth/me` | Perfil del usuario | Si (Bearer) |
 
 ### Consultas Medicas
@@ -136,20 +168,27 @@ backend/
 | `POST` | `/api/v1/medical/consultation` | Enviar consulta con sintomas | Si (Bearer) |
 | `GET` | `/api/v1/medical/consultations` | Historial de consultas | Si (Bearer) |
 
+### Analisis de Examenes
+
+| Metodo | Path | Descripcion | Auth |
+|---|---|---|---|
+| `POST` | `/api/v1/labs/analyze` | Analizar imagen de examen | Si (Bearer) |
+| `GET` | `/api/v1/labs/history` | Historial de examenes | Si (Bearer) |
+
 ### Ejemplos
 
 **Registro:**
 ```bash
 curl -X POST http://localhost:8000/api/v1/auth/register \
   -H "Content-Type: application/json" \
-  -d '{"email": "user@example.com", "password": "Password1", "full_name": "Juan Perez"}'
+  -d '{"email": "user@example.com", "password": "Password1!", "full_name": "Juan Perez"}'
 ```
 
 **Login:**
 ```bash
 curl -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email": "user@example.com", "password": "Password1"}'
+  -d '{"email": "user@example.com", "password": "Password1!"}'
 ```
 
 **Consulta medica:**
@@ -167,10 +206,11 @@ curl -X POST http://localhost:8000/api/v1/medical/consultation \
   }'
 ```
 
-**Historial:**
+**Analizar examen:**
 ```bash
-curl http://localhost:8000/api/v1/medical/consultations \
-  -H "Authorization: Bearer <token>"
+curl -X POST http://localhost:8000/api/v1/labs/analyze \
+  -H "Authorization: Bearer <token>" \
+  -F "file=@examen.jpg"
 ```
 
 ## Validaciones
@@ -180,11 +220,16 @@ curl http://localhost:8000/api/v1/medical/consultations \
 - Al menos una mayuscula
 - Al menos una minuscula
 - Al menos un numero
+- Al menos un caracter especial (`!@#$%^&*()_+-=[]{}|;:,.<>?`)
 
 ### Email
 - Formato valido (Pydantic `EmailStr`)
 - Unico en la base de datos
 - Se normaliza a minusculas
+
+### Genero
+- Acepta: `Masculino`, `Femenino`, `m`, `f`, `male`, `female`, `hombre`, `mujer`, `varon`
+- Se normaliza automaticamente a `Masculino` o `Femenino`
 
 ### Signos vitales
 - Temperatura: 34.0 — 43.0 °C
@@ -192,18 +237,156 @@ curl http://localhost:8000/api/v1/medical/consultations \
 - Presion sistolica: 70 — 260 mmHg (opcional)
 - Presion diastolica: 40 — 160 mmHg (opcional)
 
+### Imagenes de examenes
+- Solo formatos JPEG, PNG, WebP
+- Validacion por magic bytes (no por Content-Type del cliente)
+- Tamano maximo: 10 MB
+- Proteccion contra path traversal en nombres de archivo
+
 ### Respuesta de IA
 - Validada con Pydantic (Structured Outputs)
 - Campos obligatorios: `resumen`, `nivel_atencion`, `recomendacion`, `advertencia`
-- Si falta algun campo, se registra el error en logs
+- Si falta la advertencia medica, se fuerza el valor por defecto
+- Errores de parseo registrados en logs con nivel WARNING
 
 ## Seguridad
 
 - **Hashing:** Bcrypt con 12 rounds
-- **Tokens:** JWT con expiracion de 24 horas
+- **Tokens:** JWT con access tokens de 24h + refresh tokens de 7 dias
+- **Refresh automatico:** El cliente reintentara con refresh token al recibir 401
 - **CORS:** Origenes configurables via `ALLOWED_ORIGINS`
 - **Errores:** Mensajes genericos, sin detalles internos
 - **Aislamiento:** Cada usuario solo ve sus propias consultas
+- **Prompt sanitization:** Input de usuario sanitizado antes de enviar a IA
+- **Rate limiting:** Por usuario_id (no por IP, seguro detras de NAT)
+- **Request ID:** UUID unico por request, incluido en header `X-Request-ID` y logs
+- **Nombre de usuario:** HTML stripping en `full_name` para prevenir XSS
+
+## Arquitectura de IA
+
+### Doble modelo
+
+| Servicio | Modelo | Uso |
+|---|---|---|
+| `ai_service.py` | Groq (llama-3.1-8b-instant) | Consultas de texto con sintomas |
+| `vision_service.py` | Gemini 2.0 Flash | Analisis de imagenes de examenes |
+
+### Patrones comunes
+- **Singleton:** Clientes de IA reutilizados entre requests
+- **Retry:** Tenacity con backoff exponencial (2 intentos max)
+- **JSON Mode:** Respuestas estructuradas forzadas
+- **Validacion:** Pydantic parsea y valida cada respuesta
+
+## Produccion
+
+### HTTPS (OBLIGATORIO)
+
+Todos los datos medicos deben transmitirse cifrados. Nunca uses HTTP en produccion.
+
+**Opcion 1: Caddy (recomendado)**
+```bash
+# Caddyfile
+api.medassist.com {
+    reverse_proxy localhost:8000
+}
+```
+Caddy obtiene certificados TLS automaticamente con Let's Encrypt.
+
+**Opcion 2: Nginx + Certbot**
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name api.medassist.com;
+
+    ssl_certificate /etc/letsencrypt/live/api.medassist.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.medassist.com/privkey.pem;
+
+    location / {
+        proxy_pass http://localhost:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+### Migraciones de base de datos
+
+En produccion, usa Alembic para gestionar el schema:
+
+```bash
+# Aplicar migraciones pendientes
+alembic upgrade head
+
+# Ver estado actual
+alembic current
+
+# Revertir ultima migracion
+alembic downgrade -1
+```
+
+### Variables de entorno para produccion
+
+```env
+# Base de datos (obligatorio)
+DATABASE_URL=postgresql+psycopg://user:pass@db-host:5432/medassist
+
+# JWT (obligatorio, minimo 32 caracteres)
+SECRET_KEY=genera_con_python_secrets
+
+# CORS (obligatorio, tu dominio HTTPS)
+ALLOWED_ORIGINS=https://tu-dominio.com,https://app.tu-dominio.com
+
+# IA (obligatorio)
+IA_API_KEY=tu_groq_api_key
+AI_MODEL=llama-3.1-8b-instant
+
+# Vision IA (obligatorio para analisis de examenes)
+GEMINI_API_KEY=tu_gemini_api_key
+VISION_MODEL=gemini-2.0-flash
+
+# Uploads (opcional, default: ./uploads/lab_exams)
+UPLOAD_DIR=/var/data/medassist/uploads
+
+# Rate limiting
+RATE_LIMIT_CALLS=5
+RATE_LIMIT_PERIOD=60
+VISION_RATE_LIMIT_CALLS=3
+VISION_RATE_LIMIT_PERIOD=60
+
+# Sentry (recomendado)
+SENTRY_DSN=https://tu-sentry-dsn
+```
+
+### Despliegue recomendado
+
+1. **Base de datos:** PostgreSQL gestionado (AWS RDS, Supabase, Railway)
+2. **Backend:** Docker container + reverse proxy con TLS
+3. **Mobile:** Expo EAS Build con `EXPO_PUBLIC_API_URL=https://tu-api.com`
+4. **Uploads:** Volumen persistente o S3-compatible storage
+5. **Monitoreo:** Sentry para errores, logs estructurados con Request ID
+
+### Flujo de deploy completo
+
+```bash
+# 1. Clonar repo en servidor
+git clone <repo> && cd medassist-ai/backend
+
+# 2. Configurar variables
+cp .env.example .env  # Editar con valores de produccion
+
+# 3. Levantar PostgreSQL
+docker compose up -d
+
+# 4. Aplicar migraciones
+alembic upgrade head
+
+# 5. Iniciar API (con gunicorn en produccion)
+gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000
+
+# 6. Configurar Caddy/Nginx como reverse proxy con TLS
+```
 
 ## Tests
 
@@ -213,12 +396,18 @@ pytest tests/ -v
 
 # Con coverage
 pytest tests/ -v --cov=app
+
+# Un archivo especifico
+pytest tests/test_auth.py -v
 ```
+
+55 tests pasando. SQLite en memoria para aislamiento total entre tests.
 
 ## Proximos pasos
 
-- [ ] Endpoint de recordatorios de medicamentos (backend)
-- [ ] Rate limiting por endpoint (SlowAPI)
-- [ ] Refresh tokens
-- [ ] Recuperacion de contrasena
-- [ ] Migraciones con Alembic
+- [ ] Verificacion de email y recuperacion de contrasena
+- [ ] Bloqueo de cuenta tras intentos fallidos
+- [ ] Paginacion con cursor en endpoints de historial
+- [ ] Soporte offline en mobile
+- [ ] Tests unitarios para mobile
+- [ ] Integracion con S3 para almacenamiento de imagenes

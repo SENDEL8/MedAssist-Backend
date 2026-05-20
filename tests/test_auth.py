@@ -1,50 +1,12 @@
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import StaticPool
-from sqlmodel import SQLModel, Session, create_engine
 
-from app.api import deps
-from app.core import database as db_module
-from app.core.config import get_settings
 from app.main import app
-
-
-@pytest.fixture(autouse=True)
-def clear_settings_cache():
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
-
-
-@pytest.fixture(name="client")
-def client_fixture():
-    test_engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(test_engine)
-
-    original_engine = db_module.engine
-
-    def get_test_session():
-        with Session(test_engine) as session:
-            yield session
-
-    db_module.engine = test_engine
-    app.dependency_overrides[db_module.get_session] = get_test_session
-    app.dependency_overrides[deps.get_session] = get_test_session
-
-    with TestClient(app) as client:
-        yield client
-
-    app.dependency_overrides.clear()
-    db_module.engine = original_engine
 
 
 VALID_USER = {
     "email": "test@example.com",
-    "password": "Password1",
+            "password": "Password1!",
     "full_name": "Test User",
 }
 
@@ -105,7 +67,7 @@ class TestLogin:
         client.post("/api/v1/auth/register", json=VALID_USER)
         response = client.post(
             "/api/v1/auth/login",
-            json={"email": "test@example.com", "password": "Password1"},
+            json={"email": "test@example.com", "password": "Password1!"},
         )
         assert response.status_code == 200
         assert "access_token" in response.json()
@@ -114,14 +76,14 @@ class TestLogin:
         client.post("/api/v1/auth/register", json=VALID_USER)
         response = client.post(
             "/api/v1/auth/login",
-            json={"email": "test@example.com", "password": "WrongPass1"},
+            json={"email": "test@example.com", "password": "WrongPass1!"},
         )
         assert response.status_code == 401
 
     def test_login_nonexistent_user(self, client: TestClient):
         response = client.post(
             "/api/v1/auth/login",
-            json={"email": "nobody@example.com", "password": "Password1"},
+            json={"email": "nobody@example.com", "password": "Password1!"},
         )
         assert response.status_code == 401
 
@@ -129,7 +91,7 @@ class TestLogin:
         client.post("/api/v1/auth/register", json=VALID_USER)
         response = client.post(
             "/api/v1/auth/login",
-            json={"email": "TEST@EXAMPLE.COM", "password": "Password1"},
+            json={"email": "TEST@EXAMPLE.COM", "password": "Password1!"},
         )
         assert response.status_code == 200
 

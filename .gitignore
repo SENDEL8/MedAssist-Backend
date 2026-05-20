@@ -53,6 +53,7 @@ Thumbs.db
 htmlcov/
 .tox/
 .hypothesis/
+uploads/
 
 # Database
 *.db

@@ -1,15 +1,31 @@
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_session
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    decode_refresh_token,
+    hash_password,
+    verify_password,
+)
 from app.models.user import TokenResponse, User, UserCreate, UserLogin, UserResponse
 
 logger = logging.getLogger("medassist.auth")
 
 router = APIRouter()
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class RefreshResponse(BaseModel):
+    access_token: str
+    refresh_token: str
 
 
 @router.post(
@@ -40,9 +56,11 @@ async def register(
 
     logger.info("Nuevo usuario registrado: id=%s", user.id)
 
-    token = create_access_token(user.id)
+    access_token = create_access_token(user.id)
+    refresh_token = create_refresh_token(user.id)
     return TokenResponse(
-        access_token=token,
+        access_token=access_token,
+        refresh_token=refresh_token,
         user=UserResponse(
             id=user.id,
             email=user.email,
@@ -70,15 +88,51 @@ async def login(
 
     logger.info("Usuario inicio sesion: id=%s", user.id)
 
-    token = create_access_token(user.id)
+    access_token = create_access_token(user.id)
+    refresh_token = create_refresh_token(user.id)
     return TokenResponse(
-        access_token=token,
+        access_token=access_token,
+        refresh_token=refresh_token,
         user=UserResponse(
             id=user.id,
             email=user.email,
             full_name=user.full_name,
             created_at=user.created_at,
         ),
+    )
+
+
+@router.post(
+    "/refresh",
+    response_model=RefreshResponse,
+    summary="Renovar token de acceso",
+)
+async def refresh_token(
+    data: RefreshRequest,
+    session: Session = Depends(get_session),
+):
+    user_id = decode_refresh_token(data.refresh_token)
+    if user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token de renovacion invalido o expirado",
+        )
+
+    user = session.get(User, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Usuario no encontrado",
+        )
+
+    new_access_token = create_access_token(user.id)
+    new_refresh_token = create_refresh_token(user.id)
+
+    logger.info("Token renovado: id=%s", user.id)
+
+    return RefreshResponse(
+        access_token=new_access_token,
+        refresh_token=new_refresh_token,
     )
 
 

@@ -18,41 +18,44 @@ settings = get_settings()
 
 router = APIRouter()
 
-# Simple in-memory rate limiter
-_rate_limit_store: dict[str, list[float]] = defaultdict(list)
+# Simple in-memory rate limiter keyed by user_id
+_rate_limit_store: dict[int, list[float]] = defaultdict(list)
 
 
-def check_rate_limit(request: Request):
-    """Rate limit: N requests per period seconds, keyed by client IP."""
-    client_ip = request.client.host if request.client else "unknown"
+def check_rate_limit(
+    current_user: User = Depends(get_current_user),
+    request: Request = Request,
+):
+    """Rate limit: N requests per period seconds, keyed by authenticated user_id."""
+    user_id = current_user.id
     now = time.time()
     period = settings.RATE_LIMIT_PERIOD
     max_calls = settings.RATE_LIMIT_CALLS
 
     # Clean old entries
-    _rate_limit_store[client_ip] = [
-        t for t in _rate_limit_store[client_ip] if now - t < period
+    _rate_limit_store[user_id] = [
+        t for t in _rate_limit_store[user_id] if now - t < period
     ]
 
-    if len(_rate_limit_store[client_ip]) >= max_calls:
+    if len(_rate_limit_store[user_id]) >= max_calls:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Demasiadas consultas. Limite: {max_calls} cada {period} segundos.",
         )
 
-    _rate_limit_store[client_ip].append(now)
+    _rate_limit_store[user_id].append(now)
 
 
 @router.post(
     "/consultation",
     response_model=ConsultationResponse,
     summary="Consulta de sintomas con IA",
-    dependencies=[Depends(check_rate_limit)],
 )
 async def create_consultation(
     data: ConsultationRequest,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
+    _rate_limited: None = Depends(check_rate_limit),
 ):
     if not data.temperature and not data.heart_rate and not data.symptoms.strip():
         raise HTTPException(
@@ -111,12 +114,18 @@ async def create_consultation(
     summary="Historial de consultas del usuario",
 )
 async def get_user_consultations(
+    skip: int = 0,
+    limit: int = 50,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
+    limit = min(limit, 100)  # Cap at 100
+
     consultations = session.exec(
         select(Consultation)
         .where(Consultation.user_id == current_user.id)
+        .offset(skip)
+        .limit(limit)
         .order_by(Consultation.created_at.desc())
     ).all()
 
