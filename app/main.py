@@ -9,8 +9,10 @@ from fastapi.responses import JSONResponse
 
 from app.api.v1.auth import router as auth_router
 from app.api.v1.medical import router as medical_router
+from app.api.v1.labs import router as labs_router
 from app.core.config import get_settings
 from app.core.database import create_db_and_tables
+from app.models.lab_exam import LabExam  # Ensure model is registered with SQLModel.metadata
 
 settings = get_settings()
 
@@ -70,6 +72,7 @@ async def generic_exception_handler(request: Request, exc: Exception):
 
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["auth"])
 app.include_router(medical_router, prefix="/api/v1/medical", tags=["medical"])
+app.include_router(labs_router, prefix="/api/v1/labs", tags=["labs"])
 
 
 @app.get("/health")

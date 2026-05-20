@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     IA_API_KEY: str = ""
     AI_MODEL: str = "llama-3.1-8b-instant"
 
+    GEMINI_API_KEY: str = ""
+    VISION_MODEL: str = "gemini-2.0-flash"
+    VISION_RATE_LIMIT_CALLS: int = 3
+    VISION_RATE_LIMIT_PERIOD: int = 60
+
     @property
     def database_url(self) -> str:
         if self.DATABASE_URL:
