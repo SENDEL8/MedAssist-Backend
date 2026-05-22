@@ -128,7 +128,6 @@ async def analyze_lab_exam(
         user_id=current_user.id,
         extracted_values=json.dumps([v.model_dump() for v in result.extracted_values]),
         ai_summary=result.plain_language_summary,
-        ai_warning=result.medical_warning,
     )
     session.add(lab_exam)
     session.commit()
@@ -165,7 +164,6 @@ async def get_user_lab_exams(
             id=exam.id,
             extracted_values=json.loads(exam.extracted_values) if exam.extracted_values else [],
             plain_language_summary=exam.ai_summary,
-            medical_warning=exam.ai_warning,
             created_at=exam.created_at,
         )
         for exam in lab_exams

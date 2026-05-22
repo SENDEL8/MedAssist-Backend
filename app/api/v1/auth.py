@@ -1,12 +1,15 @@
 import logging
+import secrets
 from datetime import datetime, timezone
+from hashlib import sha256
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_session
 from app.core.config import get_settings
+from app.core.email import send_verification_email
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -16,12 +19,15 @@ from app.core.security import (
 )
 from app.models.login_attempt import LoginAttempt
 from app.models.user import TokenResponse, User, UserCreate, UserLogin, UserResponse
+from app.models.verification_code import VerificationCode
 
 logger = logging.getLogger("medassist.auth")
 
 settings = get_settings()
 
 router = APIRouter()
+
+CODE_EXPIRE_MINUTES = 10
 
 
 class RefreshRequest(BaseModel):
@@ -31,6 +37,28 @@ class RefreshRequest(BaseModel):
 class RefreshResponse(BaseModel):
     access_token: str
     refresh_token: str
+
+
+class VerifyRequest(BaseModel):
+    email: EmailStr
+    code: str
+
+
+class ResendRequest(BaseModel):
+    email: EmailStr
+
+
+class RegisterResponse(BaseModel):
+    message: str
+    email: str
+
+
+def _hash_code(code: str) -> str:
+    return sha256(code.encode()).hexdigest()
+
+
+def _generate_code() -> str:
+    return "".join(secrets.choice("0123456789") for _ in range(6))
 
 
 def _get_today_str() -> str:
@@ -85,9 +113,31 @@ def _reset_failed_logins(session: Session, email: str):
         session.commit()
 
 
+def _send_code(session: Session, email: str) -> bool:
+    session.exec(
+        select(VerificationCode).where(VerificationCode.email == email.lower())
+    ).all()
+    for vc in session.exec(
+        select(VerificationCode).where(VerificationCode.email == email.lower())
+    ).all():
+        session.delete(vc)
+    session.commit()
+
+    code = _generate_code()
+    vc = VerificationCode(
+        email=email.lower(),
+        code_hash=_hash_code(code),
+        expires_at=VerificationCode.generate_expires(CODE_EXPIRE_MINUTES),
+    )
+    session.add(vc)
+    session.commit()
+
+    return send_verification_email(email, code)
+
+
 @router.post(
     "/register",
-    response_model=TokenResponse,
+    response_model=RegisterResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Registrar nuevo usuario",
 )
@@ -95,23 +145,94 @@ async def register(
     data: UserCreate,
     session: Session = Depends(get_session),
 ):
-    existing = session.exec(select(User).where(User.email == data.email.lower())).first()
+    email = data.email.lower()
+    existing = session.exec(select(User).where(User.email == email)).first()
     if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Ya existe una cuenta con ese correo electronico",
-        )
+        if existing.is_verified:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ya existe una cuenta verificada con ese correo electronico",
+            )
+        session.delete(existing)
+        session.commit()
+        logger.info("Cuenta no verificada eliminada para re-registro: email=%s", email)
 
     user = User(
-        email=data.email.lower(),
+        email=email,
         hashed_password=hash_password(data.password),
         full_name=data.full_name,
+        is_verified=False,
     )
     session.add(user)
     session.commit()
     session.refresh(user)
 
-    logger.info("Nuevo usuario registrado: id=%s", user.id)
+    sent = _send_code(session, user.email)
+    if not sent:
+        logger.warning("No se pudo enviar el codigo de verificacion a %s", user.email)
+
+    logger.info("Nuevo usuario registrado (pendiente verificacion): id=%s", user.id)
+
+    return RegisterResponse(
+        message="Registro exitoso. Revisa tu email para el codigo de verificacion.",
+        email=user.email,
+    )
+
+
+@router.post(
+    "/verify-email",
+    response_model=TokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verificar email con codigo",
+)
+async def verify_email(
+    data: VerifyRequest,
+    session: Session = Depends(get_session),
+):
+    email = data.email.lower()
+
+    user = session.exec(select(User).where(User.email == email)).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Usuario no encontrado",
+        )
+
+    if user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Este correo ya fue verificado",
+        )
+
+    vc = session.exec(
+        select(VerificationCode)
+        .where(VerificationCode.email == email)
+        .order_by(VerificationCode.created_at.desc())
+    ).first()
+
+    if not vc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No hay codigo de verificacion pendiente. Solicita uno nuevo.",
+        )
+
+    if vc.is_expired:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El codigo expiro. Solicita uno nuevo.",
+        )
+
+    if vc.code_hash != _hash_code(data.code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Codigo incorrecto",
+        )
+
+    user.is_verified = True
+    session.delete(vc)
+    session.commit()
+
+    logger.info("Usuario verificado: id=%s", user.id)
 
     access_token = create_access_token(user.id)
     refresh_token = create_refresh_token(user.id)
@@ -125,6 +246,40 @@ async def register(
             created_at=user.created_at,
         ),
     )
+
+
+@router.post(
+    "/resend-code",
+    status_code=status.HTTP_200_OK,
+    summary="Reenviar codigo de verificacion",
+)
+async def resend_code(
+    data: ResendRequest,
+    session: Session = Depends(get_session),
+):
+    email = data.email.lower()
+
+    user = session.exec(select(User).where(User.email == email)).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Usuario no encontrado",
+        )
+
+    if user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Este correo ya fue verificado",
+        )
+
+    sent = _send_code(session, email)
+    if not sent:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No se pudo enviar el codigo. Verifica la configuracion SMTP.",
+        )
+
+    return {"message": "Codigo reenviado. Revisa tu email."}
 
 
 @router.post(
@@ -150,6 +305,12 @@ async def login(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Correo o contrasena incorrectos",
+        )
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Debes verificar tu email antes de iniciar sesion",
         )
 
     _reset_failed_logins(session, email)

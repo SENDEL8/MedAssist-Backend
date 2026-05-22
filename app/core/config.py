@@ -31,6 +31,9 @@ class Settings(BaseSettings):
 
     MAX_LOGIN_ATTEMPTS_PER_DAY: int = 5
 
+    SMTP_EMAIL: str = ""
+    SMTP_PASSWORD: str = ""
+
     REDIS_URL: str = ""
 
     @property

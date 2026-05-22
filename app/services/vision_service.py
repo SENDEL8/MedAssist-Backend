@@ -12,10 +12,6 @@ from app.models.lab_exam import ExtractedValue, LabExamResponse
 
 logger = logging.getLogger("medassist.vision")
 
-MEDICAL_WARNING = (
-    "Esta informacion es orientativa y no reemplaza un diagnostico medico profesional."
-)
-
 SYSTEM_PROMPT = """Eres un asistente de analisis de examenes de laboratorio. Tu proposito es extraer valores de examenes de sangre y explicarlos en lenguaje sencillo.
 
 REGLAS ESTRICTAS:
@@ -30,14 +26,12 @@ REGLAS ESTRICTAS:
   "extracted_values": [
     {"name": "Glucosa", "value": "120", "unit": "mg/dL", "reference_range": "70-100", "is_out_of_range": true}
   ],
-  "plain_language_summary": "Explicacion en lenguaje sencillo de los resultados...",
-  "medical_warning": "Esta informacion es orientativa y no reemplaza un diagnostico medico profesional."
+  "plain_language_summary": "Explicacion en lenguaje sencillo de los resultados..."
 }
 
 4. Identifica valores fuera de rango marcados con asteriscos (*) o fuera del rango de referencia.
 5. NO inventes valores que no aparecen en la imagen.
-6. El campo medical_warning DEBE incluir la frase "no reemplaza un diagnostico medico profesional".
-7. NO agregues texto adicional fuera del JSON."""
+6. NO agregues texto adicional fuera del JSON."""
 
 # Singleton Gemini client (reused across requests)
 _gemini_client = None
@@ -91,7 +85,7 @@ def _parse_response(raw: str) -> LabExamResponse:
         logger.warning("Modelo de vision devolvio error: %s - %s", error_type, message)
         raise VisionError(message, error_type)
 
-    required = {"extracted_values", "plain_language_summary", "medical_warning"}
+    required = {"extracted_values", "plain_language_summary"}
     missing = required - set(parsed.keys())
     if missing:
         logger.warning("Respuesta de vision con campos faltantes: %s", missing)
@@ -99,11 +93,6 @@ def _parse_response(raw: str) -> LabExamResponse:
             f"La respuesta de la IA esta incompleta. Faltan campos: {', '.join(missing)}",
             "missing_fields",
         )
-
-    medical_warning = str(parsed.get("medical_warning", "")).strip()
-    if not medical_warning or "no reemplaza" not in medical_warning.lower():
-        logger.warning("Respuesta de vision sin advertencia medica, usando valor por defecto")
-        medical_warning = MEDICAL_WARNING
 
     raw_values = parsed.get("extracted_values", [])
     extracted_values = []
@@ -121,7 +110,6 @@ def _parse_response(raw: str) -> LabExamResponse:
     return LabExamResponse(
         extracted_values=extracted_values,
         plain_language_summary=str(parsed["plain_language_summary"]).strip(),
-        medical_warning=medical_warning,
     )
 
 

@@ -13,6 +13,8 @@ from app.core.config import get_settings
 from app.models.user import User  # noqa: F401
 from app.models.consultation import Consultation  # noqa: F401
 from app.models.lab_exam import LabExam  # noqa: F401
+from app.models.verification_code import VerificationCode  # noqa: F401
+from app.models.login_attempt import LoginAttempt  # noqa: F401
 
 settings = get_settings()
 

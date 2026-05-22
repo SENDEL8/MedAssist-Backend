@@ -20,7 +20,6 @@ class Consultation(SQLModel, table=True):
     ai_summary: str = Field(max_length=2000, default="")
     ai_level: str = Field(max_length=200, default="")
     ai_recommendation: str = Field(max_length=2000, default="")
-    ai_warning: str = Field(max_length=2000, default="")
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         nullable=False,
@@ -112,7 +111,6 @@ class ConsultationHistoryItem(BaseModel):
     resumen: str
     nivel_atencion: str
     recomendacion: str
-    advertencia: str
     created_at: datetime
 
 
@@ -120,4 +118,3 @@ class ConsultationResponse(BaseModel):
     resumen: str
     nivel_atencion: str
     recomendacion: str
-    advertencia: str

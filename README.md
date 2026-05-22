@@ -1,6 +1,6 @@
 # MedAssist API — Backend
 
-Backend de la app MedAssist, un asistente medico personal con autenticacion segura, consultas medicas con IA, analisis de examenes de laboratorio y recordatorios de medicamentos.
+Backend de la app MedAssist, un asistente medico personal con autenticacion segura, verificacion de email, consultas medicas con IA, analisis de examenes de laboratorio y recordatorios de medicamentos.
 
 ## Stack
 
@@ -10,6 +10,7 @@ Backend de la app MedAssist, un asistente medico personal con autenticacion segu
 | Base de datos | PostgreSQL 16 |
 | ORM | SQLModel + Alembic |
 | Auth | JWT (PyJWT) + Bcrypt + Refresh tokens |
+| Verificacion email | SMTP (Gmail) + codigos de 6 digitos |
 | Validacion | Pydantic v2 |
 | IA Texto | Groq (Structured Outputs / JSON Mode) |
 | IA Vision | Gemini 2.0 Flash (OCR + analisis) |
@@ -64,9 +65,19 @@ AI_MODEL=llama-3.1-8b-instant
 GEMINI_API_KEY=tu_gemini_api_key
 VISION_MODEL=gemini-2.0-flash
 
+# SMTP para verificacion de email (Gmail)
+SMTP_EMAIL=tu_correo@gmail.com
+SMTP_PASSWORD=tu_app_password_de_google
+
 # Sentry (opcional)
 SENTRY_DSN=
 ```
+
+### Configurar SMTP (Gmail)
+
+1. Activa la **verificacion en 2 pasos** en tu cuenta de Google
+2. Genera una **contrasena de aplicacion** en [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
+3. Usa esa contrasena de 16 caracteres (sin espacios) en `SMTP_PASSWORD`
 
 ## Base de datos
 
@@ -87,9 +98,6 @@ psql -U postgres -c "CREATE DATABASE medassist;"
 **Obligatorio antes de usar la API en produccion:**
 
 ```bash
-# Generar migracion inicial (primera vez)
-alembic revision --autogenerate -m "initial schema"
-
 # Aplicar migraciones
 alembic upgrade head
 
@@ -123,18 +131,21 @@ backend/
 ├── app/
 │   ├── api/
 │   │   ├── v1/
-│   │   │   ├── auth.py       # Endpoints de autenticacion
+│   │   │   ├── auth.py       # Auth + verificacion email
 │   │   │   ├── medical.py    # Endpoints de consulta medica
 │   │   │   └── labs.py       # Endpoints de analisis de examenes
 │   │   └── deps.py           # Dependencias (auth, db, rate limit)
 │   ├── core/
 │   │   ├── config.py         # Variables de entorno
 │   │   ├── database.py       # Conexion a PostgreSQL
-│   │   └── security.py       # JWT + Bcrypt + Refresh tokens
+│   │   ├── security.py       # JWT + Bcrypt + Refresh tokens
+│   │   └── email.py          # Servicio de email SMTP
 │   ├── models/
 │   │   ├── user.py           # Modelo de usuario + validaciones
 │   │   ├── consultation.py   # Modelos de consulta medica
-│   │   └── lab_exam.py       # Modelos de examenes de laboratorio
+│   │   ├── lab_exam.py       # Modelos de examenes de laboratorio
+│   │   ├── verification_code.py  # Codigos de verificacion
+│   │   └── login_attempt.py  # Intentos fallidos de login
 │   ├── services/
 │   │   ├── ai_service.py     # Servicio de IA (consultas texto - Groq)
 │   │   └── vision_service.py # Servicio de vision (examenes - Gemini)
@@ -156,8 +167,10 @@ backend/
 
 | Metodo | Path | Descripcion | Auth |
 |---|---|---|---|
-| `POST` | `/api/v1/auth/register` | Registrar nuevo usuario | No |
-| `POST` | `/api/v1/auth/login` | Inicio de sesion | No |
+| `POST` | `/api/v1/auth/register` | Registrar nuevo usuario (envia codigo por email) | No |
+| `POST` | `/api/v1/auth/verify-email` | Verificar email con codigo de 6 digitos | No |
+| `POST` | `/api/v1/auth/resend-code` | Reenviar codigo de verificacion | No |
+| `POST` | `/api/v1/auth/login` | Inicio de sesion (requiere email verificado) | No |
 | `POST` | `/api/v1/auth/refresh` | Renovar token de acceso | No (refresh token) |
 | `GET` | `/api/v1/auth/me` | Perfil del usuario | Si (Bearer) |
 
@@ -182,6 +195,13 @@ backend/
 curl -X POST http://localhost:8000/api/v1/auth/register \
   -H "Content-Type: application/json" \
   -d '{"email": "user@example.com", "password": "Password1!", "full_name": "Juan Perez"}'
+```
+
+**Verificar email:**
+```bash
+curl -X POST http://localhost:8000/api/v1/auth/verify-email \
+  -H "Content-Type: application/json" \
+  -d '{"email": "user@example.com", "code": "123456"}'
 ```
 
 **Login:**
@@ -213,6 +233,20 @@ curl -X POST http://localhost:8000/api/v1/labs/analyze \
   -F "file=@examen.jpg"
 ```
 
+## Flujo de Verificacion de Email
+
+1. Usuario se registra → se crea cuenta con `is_verified = false`
+2. Se genera codigo de 6 digitos y se envia por email
+3. Usuario ingresa codigo en `/verify-email`
+4. Si el codigo es valido y no expiro → `is_verified = true`, se devuelven tokens JWT
+5. Si expiro → usuario puede solicitar reenvio con `/resend-code`
+6. Login requiere `is_verified = true`, si no → error 403
+
+**Notas:**
+- Codigo expira en 10 minutos
+- Si un usuario no verificado intenta registrarse de nuevo, se elimina la cuenta pendiente y se crea una nueva
+- Cuentas verificadas no pueden ser reemplazadas (error 409)
+
 ## Validaciones
 
 ### Contrasena
@@ -238,21 +272,16 @@ curl -X POST http://localhost:8000/api/v1/labs/analyze \
 - Presion diastolica: 40 — 160 mmHg (opcional)
 
 ### Imagenes de examenes
-- Solo formatos JPEG, PNG, WebP
+- Solo formatos JPEG, PNG
 - Validacion por magic bytes (no por Content-Type del cliente)
 - Tamano maximo: 10 MB
 - Proteccion contra path traversal en nombres de archivo
-
-### Respuesta de IA
-- Validada con Pydantic (Structured Outputs)
-- Campos obligatorios: `resumen`, `nivel_atencion`, `recomendacion`, `advertencia`
-- Si falta la advertencia medica, se fuerza el valor por defecto
-- Errores de parseo registrados en logs con nivel WARNING
 
 ## Seguridad
 
 - **Hashing:** Bcrypt con 12 rounds
 - **Tokens:** JWT con access tokens de 24h + refresh tokens de 7 dias
+- **Verificacion email:** Codigo de 6 digitos con expiracion de 10 min
 - **Refresh automatico:** El cliente reintentara con refresh token al recibir 401
 - **CORS:** Origenes configurables via `ALLOWED_ORIGINS`
 - **Errores:** Mensajes genericos, sin detalles internos
@@ -261,6 +290,7 @@ curl -X POST http://localhost:8000/api/v1/labs/analyze \
 - **Rate limiting:** Por usuario_id (no por IP, seguro detras de NAT)
 - **Request ID:** UUID unico por request, incluido en header `X-Request-ID` y logs
 - **Nombre de usuario:** HTML stripping en `full_name` para prevenir XSS
+- **Bloqueo de cuenta:** Tras 5 intentos fallidos de login por dia
 
 ## Arquitectura de IA
 
@@ -276,6 +306,18 @@ curl -X POST http://localhost:8000/api/v1/labs/analyze \
 - **Retry:** Tenacity con backoff exponencial (2 intentos max)
 - **JSON Mode:** Respuestas estructuradas forzadas
 - **Validacion:** Pydantic parsea y valida cada respuesta
+
+## Base de Datos
+
+### Tablas
+
+| Tabla | Descripcion |
+|---|---|
+| `users` | Usuarios con `is_verified` |
+| `login_attempts` | Control de intentos fallidos por dia |
+| `verification_codes` | Codigos de verificacion con expiracion |
+| `consultations` | Consultas medicas con resumen, nivel y recomendacion |
+| `lab_exams` | Examenes con valores extraidos y resumen de IA |
 
 ## Produccion
 
@@ -311,21 +353,6 @@ server {
 }
 ```
 
-### Migraciones de base de datos
-
-En produccion, usa Alembic para gestionar el schema:
-
-```bash
-# Aplicar migraciones pendientes
-alembic upgrade head
-
-# Ver estado actual
-alembic current
-
-# Revertir ultima migracion
-alembic downgrade -1
-```
-
 ### Variables de entorno para produccion
 
 ```env
@@ -345,6 +372,10 @@ AI_MODEL=llama-3.1-8b-instant
 # Vision IA (obligatorio para analisis de examenes)
 GEMINI_API_KEY=tu_gemini_api_key
 VISION_MODEL=gemini-2.0-flash
+
+# SMTP para verificacion de email (obligatorio)
+SMTP_EMAIL=tu_correo@gmail.com
+SMTP_PASSWORD=tu_app_password_de_google
 
 # Uploads (opcional, default: ./uploads/lab_exams)
 UPLOAD_DIR=/var/data/medassist/uploads
@@ -405,9 +436,9 @@ pytest tests/test_auth.py -v
 
 ## Proximos pasos
 
-- [ ] Verificacion de email y recuperacion de contrasena
-- [ ] Bloqueo de cuenta tras intentos fallidos
+- [ ] Recuperacion de contrasena por email
 - [ ] Paginacion con cursor en endpoints de historial
 - [ ] Soporte offline en mobile
 - [ ] Tests unitarios para mobile
 - [ ] Integracion con S3 para almacenamiento de imagenes
+- [ ] Guardar imagen subida en examenes de laboratorio

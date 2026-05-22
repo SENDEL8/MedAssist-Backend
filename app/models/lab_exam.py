@@ -12,7 +12,6 @@ class LabExam(SQLModel, table=True):
     image_path: str | None = Field(default=None, max_length=500)
     extracted_values: str = Field(max_length=5000, default="[]")
     ai_summary: str = Field(max_length=3000, default="")
-    ai_warning: str = Field(max_length=2000, default="")
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         nullable=False,
@@ -30,12 +29,10 @@ class ExtractedValue(BaseModel):
 class LabExamResponse(BaseModel):
     extracted_values: list[ExtractedValue]
     plain_language_summary: str
-    medical_warning: str
 
 
 class LabExamHistoryItem(BaseModel):
     id: int
     extracted_values: list[ExtractedValue]
     plain_language_summary: str
-    medical_warning: str
     created_at: datetime

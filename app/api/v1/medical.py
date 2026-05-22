@@ -80,7 +80,6 @@ async def create_consultation(
         ai_summary=ai_result.resumen,
         ai_level=ai_result.nivel_atencion,
         ai_recommendation=ai_result.recomendacion,
-        ai_warning=ai_result.advertencia,
     )
     session.add(consultation)
     session.commit()
@@ -126,7 +125,6 @@ async def get_user_consultations(
             resumen=c.ai_summary,
             nivel_atencion=c.ai_level,
             recomendacion=c.ai_recommendation,
-            advertencia=c.ai_warning,
             created_at=c.created_at,
         )
         for c in consultations
