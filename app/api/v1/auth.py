@@ -4,12 +4,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_session
 from app.core.config import get_settings
-from app.core.email import send_verification_email
+from app.core.email import send_password_reset_email, send_verification_email
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -51,6 +51,47 @@ class ResendRequest(BaseModel):
 class RegisterResponse(BaseModel):
     message: str
     email: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def password_strength(cls, v: str) -> str:
+        if not any(c.isupper() for c in v):
+            raise ValueError("La contrasena debe contener al menos una letra mayuscula")
+        if not any(c.islower() for c in v):
+            raise ValueError("La contrasena debe contener al menos una letra minuscula")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("La contrasena debe contener al menos un numero")
+        if not any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in v):
+            raise ValueError("La contrasena debe contener al menos un caracter especial (!@#$%^&*...)")
+        return v
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    code: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def password_strength(cls, v: str) -> str:
+        if not any(c.isupper() for c in v):
+            raise ValueError("La contrasena debe contener al menos una letra mayuscula")
+        if not any(c.islower() for c in v):
+            raise ValueError("La contrasena debe contener al menos una letra minuscula")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("La contrasena debe contener al menos un numero")
+        if not any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in v):
+            raise ValueError("La contrasena debe contener al menos un caracter especial (!@#$%^&*...)")
+        return v
 
 
 def _hash_code(code: str) -> str:
@@ -133,6 +174,25 @@ def _send_code(session: Session, email: str) -> bool:
     session.commit()
 
     return send_verification_email(email, code)
+
+
+def _send_password_reset_code(session: Session, email: str) -> bool:
+    for vc in session.exec(
+        select(VerificationCode).where(VerificationCode.email == email.lower())
+    ).all():
+        session.delete(vc)
+    session.commit()
+
+    code = _generate_code()
+    vc = VerificationCode(
+        email=email.lower(),
+        code_hash=_hash_code(code),
+        expires_at=VerificationCode.generate_expires(CODE_EXPIRE_MINUTES),
+    )
+    session.add(vc)
+    session.commit()
+
+    return send_password_reset_email(email, code)
 
 
 @router.post(
@@ -280,6 +340,118 @@ async def resend_code(
         )
 
     return {"message": "Codigo reenviado. Revisa tu email."}
+
+
+@router.post(
+    "/forgot-password",
+    status_code=status.HTTP_200_OK,
+    summary="Solicitar codigo para restablecer contrasena",
+)
+async def forgot_password(
+    data: ForgotPasswordRequest,
+    session: Session = Depends(get_session),
+):
+    email = data.email.lower()
+
+    user = session.exec(select(User).where(User.email == email)).first()
+    if not user or not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No existe una cuenta verificada con ese correo electronico",
+        )
+
+    sent = _send_password_reset_code(session, email)
+    if not sent:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No se pudo enviar el codigo. Verifica la configuracion SMTP.",
+        )
+
+    logger.info("Codigo de restablecimiento enviado: email=%s", email)
+
+    return {"message": "Codigo enviado. Revisa tu email para restablecer tu contrasena."}
+
+
+@router.post(
+    "/reset-password",
+    status_code=status.HTTP_200_OK,
+    summary="Restablecer contrasena con codigo",
+)
+async def reset_password(
+    data: ResetPasswordRequest,
+    session: Session = Depends(get_session),
+):
+    email = data.email.lower()
+
+    user = session.exec(select(User).where(User.email == email)).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Usuario no encontrado",
+        )
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La cuenta no esta verificada. Verifica tu email primero.",
+        )
+
+    vc = session.exec(
+        select(VerificationCode)
+        .where(VerificationCode.email == email)
+        .order_by(VerificationCode.created_at.desc())
+    ).first()
+
+    if not vc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No hay codigo de restablecimiento pendiente. Solicita uno nuevo.",
+        )
+
+    if vc.is_expired:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El codigo expiro. Solicita uno nuevo.",
+        )
+
+    if vc.code_hash != _hash_code(data.code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Codigo incorrecto",
+        )
+
+    user.hashed_password = hash_password(data.new_password)
+    session.delete(vc)
+    _reset_failed_logins(session, email)
+    session.commit()
+
+    logger.info("Contrasena restablecida: id=%s", user.id)
+
+    return {"message": "Contrasena restablecida exitosamente."}
+
+
+@router.post(
+    "/change-password",
+    status_code=status.HTTP_200_OK,
+    summary="Cambiar contrasena (usuario autenticado)",
+)
+async def change_password(
+    data: ChangePasswordRequest,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    if not verify_password(data.current_password, current_user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="La contrasena actual no es correcta",
+        )
+
+    current_user.hashed_password = hash_password(data.new_password)
+    session.commit()
+
+    logger.info("Contrasena cambiada: id=%s", current_user.id)
+
+    return {"message": "Contrasena actualizada exitosamente."}
 
 
 @router.post(
