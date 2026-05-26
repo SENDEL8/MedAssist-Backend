@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
 
@@ -33,7 +33,7 @@ class ConsultationRequest(BaseModel):
     heart_rate: int = Field(description="Ritmo cardiaco en BPM")
     systolic_bp: int | None = Field(default=None, description="Presion arterial sistolica")
     diastolic_bp: int | None = Field(default=None, description="Presion arterial diastolica")
-    symptoms: list[str] = Field(min_length=1, description="Lista de sintomas seleccionados")
+    symptoms: list[str] = Field(description="Lista de sintomas seleccionados")
     description: str | None = Field(default=None, max_length=2000, description="Descripcion adicional")
 
     @field_validator("age")
@@ -90,12 +90,11 @@ class ConsultationRequest(BaseModel):
             raise ValueError("Presion diastolica fuera de rango realista (40 - 160 mmHg)")
         return v
 
-    @field_validator("symptoms")
-    @classmethod
-    def validate_symptoms_not_empty(cls, v: list[str]) -> list[str]:
-        if not v:
-            raise ValueError("Debe seleccionar al menos un sintoma")
-        return v
+    @model_validator(mode="after")
+    def validate_symptoms_or_description(self) -> "ConsultationRequest":
+        if not self.symptoms and not self.description:
+            raise ValueError("Debe proporcionar al menos un sintoma o una descripcion adicional")
+        return self
 
 
 class ConsultationHistoryItem(BaseModel):

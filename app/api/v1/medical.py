@@ -40,7 +40,7 @@ async def create_consultation(
     session: Session = Depends(get_session),
     _rate_limited: None = Depends(check_consultation_rate_limit),
 ):
-    if not data.temperature and not data.heart_rate and not data.symptoms.strip():
+    if not data.temperature and not data.heart_rate and not data.symptoms and not data.description:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Debe proporcionar al menos un signo vital o descripcion de sintomas",
