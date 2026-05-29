@@ -42,7 +42,9 @@ REGLAS ESTRICTAS:
 
 5. NO inventes datos que el usuario no proporciono.
 
-6. NO agregues texto adicional fuera del JSON."""
+6. NO agregues texto adicional fuera del JSON.
+
+7. berifica que no hayan valosres contradictorios o incoherentes entre los sintomas y signos vitales por ejemlo que tenga fiebre pero que su temperatura se normal. Si hay incoherencias, responde con el mismo mensaje de rechazo del punto 3."""
 
 # Singleton Groq client (reused across requests)
 _groq_client = None
