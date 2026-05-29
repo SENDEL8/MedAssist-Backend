@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import re
 
 from pydantic import BaseModel, EmailStr, field_validator
@@ -19,6 +19,8 @@ class User(SQLModel, table=True):
     email: str = Field(unique=True, index=True, max_length=255)
     hashed_password: str = Field(max_length=255)
     full_name: str = Field(max_length=200)
+    birth_date: date | None = Field(default=None)
+    gender: str | None = Field(default=None, max_length=20)
     is_verified: bool = Field(default=False)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
@@ -39,6 +41,8 @@ class UserCreate(SQLModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=2, max_length=200)
+    birth_date: date | None = Field(default=None)
+    gender: str | None = Field(default=None, max_length=20)
 
     @field_validator("full_name")
     @classmethod
@@ -68,7 +72,15 @@ class UserResponse(BaseModel):
     id: int
     email: str
     full_name: str
+    birth_date: date | None = None
+    gender: str | None = None
+    age: int | None = None
     created_at: datetime
+
+
+class PrefillResponse(BaseModel):
+    age: int | None = None
+    gender: str | None = None
 
 
 class TokenResponse(BaseModel):

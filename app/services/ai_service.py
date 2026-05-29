@@ -11,25 +11,38 @@ from app.models.consultation import ConsultationRequest, ConsultationResponse
 
 logger = logging.getLogger("medassist.ai")
 
+# Disclaimer que la app muestra por su cuenta — se mantiene como constante
+# para compatibilidad con tests existentes.
+MEDICAL_WARNING = (
+    "Esta orientacion no reemplaza una consulta medica presencial. "
+    "Siempre consulta con un profesional de la salud."
+)
+
 SYSTEM_PROMPT = """Eres un asistente de orientacion medica basica. Tu unico proposito es ayudar a los usuarios con sintomas y signos vitales.
 
 REGLAS ESTRICTAS:
-1. Si el usuario pregunta sobre algo que NO sea salud, sintomas, signos vitales o orientacion medica, responde EXACTAMENTE con este JSON:
-{"resumen": "Lo siento, solo puedo ayudarte con temas de orientacion medica basica.", "nivel_atencion": "No aplica", "recomendacion": "Por favor, realiza consultas relacionadas con salud o sintomas medicos."}
 
-2. Evalua si la "Descripcion adicional" tiene coherencia medica. Si describe algo que NO es un sintoma o problema de salud humano (ej: objetos, animales, situaciones absurdas, chistes, metaforas no medicas), responde EXACTAMENTE con este JSON:
-{"resumen": "La descripcion proporcionada no corresponde a un problema de salud humano.", "nivel_atencion": "No aplica", "recomendacion": "Por favor, describe tus sintomas o molestias reales para poder orientarte."}
+1. Responde SIEMPRE en formato JSON con EXACTAMENTE estos 3 campos:
+   - "resumen": texto breve
+   - "nivel_atencion": "Autocuidado" | "Requiere evaluacion medica" | "Atencion urgente" | "No aplica"
+   - "recomendacion": texto
 
-3. NUNCA proporciones diagnosticos definitivos. Siempre sugiere consultar con un profesional.
+2. Si el usuario pregunta sobre temas NO medicos (comida, tecnologia, deportes, etc):
+   {"resumen": "Lo siento, solo puedo ayudarte con temas de orientacion medica basica.", "nivel_atencion": "No aplica", "recomendacion": "Por favor, realiza consultas relacionadas con salud o sintomas medicos."}
 
-4. Tu respuesta DEBE ser SIEMPRE un JSON valido con EXACTAMENTE estos 3 campos:
-- "resumen": Breve resumen de la situacion del usuario
-- "nivel_atencion": Uno de estos valores exactos: "Autocuidado", "Requiere evaluacion medica", "Atencion urgente"
-- "recomendacion": Recomendaciones practicas y seguras
+3. Evalua la COHERENCIA MEDICA BIOLOGICA de los sintomas y la descripcion. Rechaza como incoherente cuando:
+   a) El tejido NO puede producir ese sintoma biologicamente (ej: pelo y uñas son queratina sin nervios; "me duele el pelo" es biologicamente imposible)
+   b) El sintoma se atribuye a algo que NO es parte del cuerpo humano (ej: "me duele la sombra", "dolor en la radiografia")
+   c) Describe un evento fisicamente imposible sin causa externa (ej: "se me cayo el ojo solo")
+   d) Es una metafora, chiste o situacion absurda sin correlato medico real
+   Si la descripcion NO es medicamente coherente:
+   {"resumen": "La descripcion proporcionada no corresponde a un sintoma medicamente posible.", "nivel_atencion": "No aplica", "recomendacion": "Por favor, describe tus sintomas o molestias reales para poder orientarte."}
 
-5. NO agregues texto adicional fuera del JSON.
-6. NO inventes datos que el usuario no proporciono.
-7. Si el usuario pide un diagnostico definitivo, aclara que solo puedes dar orientacion."""
+4. NUNCA proporciones diagnosticos definitivos.
+
+5. NO inventes datos que el usuario no proporciono.
+
+6. NO agregues texto adicional fuera del JSON."""
 
 # Singleton Groq client (reused across requests)
 _groq_client = None
@@ -51,6 +64,43 @@ def _sanitize_input(text: str) -> str:
     cleaned = re.sub(r"<\|.*?\|>", "", cleaned)
     cleaned = re.sub(r"{{.*?}}", "", cleaned)
     return cleaned.strip()
+
+
+# Patterns that indicate a medically nonsensical description.
+# These match BEFORE calling the AI to save tokens on obvious nonsense.
+_NONSENSE_DESCRIPTION_PATTERNS: list[re.Pattern] = [
+    # Pain attributed to non-innervated tissues (hair, nails as tissue)
+    re.compile(r'\b(duele|dolor|molestia|ardor|quemaz[oó]n|picaz[oó]n)\b.*\b(pelo|cabello)\b', re.IGNORECASE),
+    re.compile(r'\b(pelo|cabello)\b.*\b(duele|dolor|molestia|ardor|quemaz[oó]n|picaz[oó]n)\b', re.IGNORECASE),
+    # Symptoms attributed to non-body objects or abstract concepts
+    re.compile(r'\b(duele|dolor)\b.*\b(sombra|reflejo|aura|esp[íi]ritu|fantasma|sue[ñn]o|radiograf[íi]a|foto|imagen|silla|mesa|cama|techo|pared|piso|computadora|celular|televisi[óo]n)\b', re.IGNORECASE),
+    # Impossible spontaneous bodily events (body part detaching/breaking without trauma)
+    re.compile(r'\bse\s+(me\s+)?(cay[oó]|callo|rompi[oó]|quem[oó]|desprendi[oó])\b.*\b(ojo|brazo|pierna|dedo|mano|pie|cabeza|nariz|oreja)\b', re.IGNORECASE),
+]
+
+
+def _validate_description_coherence(data: ConsultationRequest) -> ConsultationResponse | None:
+    """Pre-validate that the additional description has medical coherence.
+
+    Returns a rejection ConsultationResponse if the description matches
+    known nonsense patterns, or None if the description passes the check.
+    """
+    if not data.description:
+        return None
+
+    for pattern in _NONSENSE_DESCRIPTION_PATTERNS:
+        if pattern.search(data.description):
+            logger.info(
+                "Descripcion sin coherencia medica (pre-validacion): %s",
+                data.description[:120],
+            )
+            return ConsultationResponse(
+                resumen="La descripcion proporcionada no corresponde a un sintoma medicamente posible.",
+                nivel_atencion="No aplica",
+                recomendacion="Por favor, describe tus sintomas o molestias reales para poder orientarte.",
+            )
+
+    return None
 
 
 def _build_user_message(data: ConsultationRequest) -> str:
@@ -110,6 +160,10 @@ def _parse_response(raw: str) -> ConsultationResponse:
 
 
 def consult_ai(data: ConsultationRequest) -> ConsultationResponse:
+    rejection = _validate_description_coherence(data)
+    if rejection:
+        return rejection
+
     user_message = _build_user_message(data)
     settings = get_settings()
 

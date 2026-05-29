@@ -1,6 +1,7 @@
 import logging
+import re
 import secrets
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import sha256
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -18,7 +19,7 @@ from app.core.security import (
     verify_password,
 )
 from app.models.login_attempt import LoginAttempt
-from app.models.user import TokenResponse, User, UserCreate, UserLogin, UserResponse
+from app.models.user import PrefillResponse, TokenResponse, User, UserCreate, UserLogin, UserResponse
 from app.models.verification_code import VerificationCode
 
 logger = logging.getLogger("medassist.auth")
@@ -28,6 +29,13 @@ settings = get_settings()
 router = APIRouter()
 
 CODE_EXPIRE_MINUTES = 10
+
+
+def _compute_age(birth_date: date | None) -> int | None:
+    if birth_date is None:
+        return None
+    today = date.today()
+    return today.year - birth_date.year - ((today.month, today.day) < (birth_date.month, birth_date.day))
 
 
 class RefreshRequest(BaseModel):
@@ -51,6 +59,12 @@ class ResendRequest(BaseModel):
 class RegisterResponse(BaseModel):
     message: str
     email: str
+
+
+class UpdateProfileRequest(BaseModel):
+    full_name: str | None = Field(default=None, min_length=1, max_length=200)
+    birth_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    gender: str | None = Field(default=None, max_length=20)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -221,6 +235,8 @@ async def register(
         email=email,
         hashed_password=hash_password(data.password),
         full_name=data.full_name,
+        birth_date=data.birth_date,
+        gender=data.gender,
         is_verified=False,
     )
     session.add(user)
@@ -303,6 +319,9 @@ async def verify_email(
             id=user.id,
             email=user.email,
             full_name=user.full_name,
+            birth_date=user.birth_date,
+            gender=user.gender,
+            age=_compute_age(user.birth_date),
             created_at=user.created_at,
         ),
     )
@@ -497,6 +516,9 @@ async def login(
             id=user.id,
             email=user.email,
             full_name=user.full_name,
+            birth_date=user.birth_date,
+            gender=user.gender,
+            age=_compute_age(user.birth_date),
             created_at=user.created_at,
         ),
     )
@@ -548,5 +570,86 @@ async def get_me(
         id=current_user.id,
         email=current_user.email,
         full_name=current_user.full_name,
+        birth_date=current_user.birth_date,
+        gender=current_user.gender,
+        age=_compute_age(current_user.birth_date),
         created_at=current_user.created_at,
+    )
+
+
+@router.patch(
+    "/me",
+    response_model=UserResponse,
+    summary="Actualizar perfil del usuario actual",
+)
+async def update_me(
+    data: dict,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    logger.warning("update_me body: %s", data)
+    birth_date_str = data.get("birth_date")
+    gender_str = data.get("gender")
+    full_name_str = data.get("full_name")
+    now = datetime.now(timezone.utc).date()
+
+    if full_name_str is not None:
+        if not isinstance(full_name_str, str) or len(full_name_str) < 1:
+            raise HTTPException(status_code=422, detail="full_name debe tener al menos 1 caracter")
+        current_user.full_name = full_name_str
+
+    if birth_date_str is not None:
+        if not isinstance(birth_date_str, str):
+            raise HTTPException(status_code=422, detail="Formato de fecha invalido")
+        match_dmy = re.match(r"^(\d{2})/(\d{2})/(\d{4})$", birth_date_str)
+        match_ymd = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", birth_date_str)
+        if match_dmy:
+            day, month, year = int(match_dmy.group(1)), int(match_dmy.group(2)), int(match_dmy.group(3))
+            try:
+                parsed = date(year, month, day)
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Fecha de nacimiento no valida")
+        elif match_ymd:
+            try:
+                parsed = datetime.strptime(birth_date_str, "%Y-%m-%d").date()
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Fecha de nacimiento no valida")
+        else:
+            raise HTTPException(status_code=422, detail="Formato de fecha invalido. Use DD/MM/AAAA")
+        if parsed > now:
+            raise HTTPException(status_code=422, detail="La fecha de nacimiento no puede ser futura")
+        if parsed < datetime(1900, 1, 1).date():
+            raise HTTPException(status_code=422, detail="Fecha de nacimiento no valida")
+        current_user.birth_date = parsed
+
+    if gender_str is not None:
+        if not isinstance(gender_str, str) or len(gender_str) > 20:
+            raise HTTPException(status_code=422, detail="Genero invalido")
+        current_user.gender = gender_str
+    session.add(current_user)
+    session.commit()
+    session.refresh(current_user)
+    logger.info("Perfil actualizado: id=%s", current_user.id)
+    return UserResponse(
+        id=current_user.id,
+        email=current_user.email,
+        full_name=current_user.full_name,
+        birth_date=current_user.birth_date,
+        gender=current_user.gender,
+        age=_compute_age(current_user.birth_date),
+        created_at=current_user.created_at,
+    )
+
+
+@router.get(
+    "/me/prefill",
+    response_model=PrefillResponse,
+    summary="Obtener datos para autocompletar consulta",
+)
+async def get_prefill(
+    current_user: User = Depends(get_current_user),
+):
+    return PrefillResponse(
+        age=_compute_age(current_user.birth_date),
+        gender=current_user.gender,
     )

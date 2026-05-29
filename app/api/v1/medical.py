@@ -1,13 +1,15 @@
 import logging
+from math import ceil
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlmodel import Session, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlmodel import Session, select, func
 
 from app.api.deps import get_current_user
 from app.core.database import get_session
 from app.core.config import get_settings
 from app.core.rate_limiter import check_rate_limit
 from app.models.consultation import Consultation, ConsultationHistoryItem, ConsultationRequest, ConsultationResponse
+from app.models.page import Page
 from app.models.user import User
 from app.services.ai_service import consult_ai
 
@@ -67,6 +69,13 @@ async def create_consultation(
             detail="Error al procesar la consulta con IA. Intente nuevamente.",
         ) from exc
 
+    if ai_result.nivel_atencion == "No aplica":
+        logger.info("Consulta rechazada (No aplica): user_id=%s, motivo=%s", current_user.id, ai_result.resumen)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ai_result.resumen,
+        )
+
     consultation = Consultation(
         user_id=current_user.id,
         age=data.age,
@@ -84,7 +93,6 @@ async def create_consultation(
     session.add(consultation)
     session.commit()
     session.refresh(consultation)
-
     logger.info("Consulta creada: id=%s, user_id=%s, nivel=%s", consultation.id, current_user.id, ai_result.nivel_atencion)
 
     return ai_result
@@ -92,26 +100,31 @@ async def create_consultation(
 
 @router.get(
     "/consultations",
-    response_model=list[ConsultationHistoryItem],
+    response_model=Page[ConsultationHistoryItem],
     summary="Historial de consultas del usuario",
 )
 async def get_user_consultations(
-    skip: int = 0,
-    limit: int = 50,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    limit = min(limit, 100)
+    offset = (page - 1) * page_size
+    limit = page_size
+
+    total = session.exec(
+        select(func.count()).select_from(Consultation).where(Consultation.user_id == current_user.id)
+    ).one()
 
     consultations = session.exec(
         select(Consultation)
         .where(Consultation.user_id == current_user.id)
-        .offset(skip)
+        .offset(offset)
         .limit(limit)
         .order_by(Consultation.created_at.desc())
     ).all()
 
-    return [
+    items = [
         ConsultationHistoryItem(
             id=c.id,
             age=c.age,
@@ -129,3 +142,11 @@ async def get_user_consultations(
         )
         for c in consultations
     ]
+
+    return Page[ConsultationHistoryItem](
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        has_next=(offset + limit) < total,
+    )

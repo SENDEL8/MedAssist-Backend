@@ -1,14 +1,15 @@
 import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
-from sqlmodel import Session, select
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status
+from sqlmodel import Session, select, func
 
 from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.database import get_session
 from app.core.rate_limiter import check_rate_limit
 from app.models.lab_exam import LabExam, LabExamHistoryItem, LabExamResponse
+from app.models.page import Page
 from app.models.user import User
 from app.services.vision_service import VisionError, analyze_image
 
@@ -140,26 +141,31 @@ async def analyze_lab_exam(
 
 @router.get(
     "/history",
-    response_model=list[LabExamHistoryItem],
+    response_model=Page[LabExamHistoryItem],
     summary="Historial de examenes de laboratorio del usuario",
 )
 async def get_user_lab_exams(
-    skip: int = 0,
-    limit: int = 50,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    limit = min(limit, 100)
+    offset = (page - 1) * page_size
+    limit = page_size
+
+    total = session.exec(
+        select(func.count()).select_from(LabExam).where(LabExam.user_id == current_user.id)
+    ).one()
 
     lab_exams = session.exec(
         select(LabExam)
         .where(LabExam.user_id == current_user.id)
-        .offset(skip)
+        .offset(offset)
         .limit(limit)
         .order_by(LabExam.created_at.desc())
     ).all()
 
-    return [
+    items = [
         LabExamHistoryItem(
             id=exam.id,
             extracted_values=json.loads(exam.extracted_values) if exam.extracted_values else [],
@@ -168,3 +174,11 @@ async def get_user_lab_exams(
         )
         for exam in lab_exams
     ]
+
+    return Page[LabExamHistoryItem](
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        has_next=(offset + limit) < total,
+    )
